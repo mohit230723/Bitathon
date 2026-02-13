@@ -60,35 +60,41 @@ class BitathonDataPipeline:
         logger.info(f"Total records loaded: {len(self.beneficiary_data)}")
         return self.beneficiary_data
 
-    def filter_cohort(self, target_variable: str = "SP_CHRNKIDN", target_value: int = 1) -> pd.DataFrame:
+    def filter_cohort(self, conditions: dict = {"SP_CHRNKIDN": 1}) -> pd.DataFrame:
         """
-        Filters the loaded data for the target cohort (e.g., CKD patients).
-        
-        Logic:
-        - If a patient has the condition in ANY year, they are included.
-        - Returns a 'Master Patient Index' with one row per patient (aggregating years).
+        Filters the loaded data for a cohort defined by multiple conditions AND logic.
+        Example: {"SP_CHRNKIDN": 1, "SP_CHF": 1} means patient must have BOTH.
         """
         if self.beneficiary_data is None:
             raise ValueError("Beneficiary data not loaded. Call load_beneficiaries() first.")
             
-        logger.info(f"Filtering for {target_variable} == {target_value}...")
+        logger.info(f"Filtering for conditions: {conditions}...")
         
-        # Identification of patients who EVER had the condition
-        # Group by DESYNPUF_ID and check if any record matches
+        # Start with all IDs
+        valid_ids = set(self.beneficiary_data['DESYNPUF_ID'].unique())
         
-        # 1. Identify IDs of target cohort
-        target_ids = self.beneficiary_data[
-            self.beneficiary_data[target_variable] == target_value
-        ]['DESYNPUF_ID'].unique()
+        for col, val in conditions.items():
+            # Find IDs that meet this specific condition
+            condition_ids = set(self.beneficiary_data[
+                self.beneficiary_data[col] == val
+            ]['DESYNPUF_ID'].unique())
+            
+            # Intersection: Patient must meet THIS condition AND all previous ones
+            valid_ids = valid_ids.intersection(condition_ids)
+            
+        logger.info(f"Found {len(valid_ids)} unique patients matching ALL conditions.")
         
-        logger.info(f"Found {len(target_ids)} unique patients with {target_variable} == {target_value}.")
+        if not valid_ids:
+            logger.warning("No patients found matching all criteria!")
+            self.cohort = pd.DataFrame()
+            return self.cohort
         
-        # 2. Filter the main dataset to only these patients
-        cohort_full_history = self.beneficiary_data[
-            self.beneficiary_data['DESYNPUF_ID'].isin(target_ids)
+        # Filter main dataset
+        cohort_history = self.beneficiary_data[
+            self.beneficiary_data['DESYNPUF_ID'].isin(valid_ids)
         ].copy()
         
-        self.cohort = cohort_full_history
+        self.cohort = cohort_history
         return self.cohort
 
     def get_cohort_stats(self):
@@ -292,6 +298,18 @@ class BitathonDataPipeline:
         
         # 3. CFI = Unique / Total
         cfi = (unique_providers / total_visits).rename('CARE_FRAGMENTATION_INDEX')
+
+        # 3b. Continuity of Care Index (COCI)
+        # Formula: (Sum(visits_per_prov^2) - Total_Visits) / (Total_Visits * (Total_Visits - 1))
+        # Requires deeper groupby: Patient -> Provider -> Count
+        prov_counts = df.groupby(['DESYNPUF_ID', 'PROVIDER_ID']).size()
+        prov_counts_sq = (prov_counts ** 2).groupby('DESYNPUF_ID').sum()
+        
+        numerator = prov_counts_sq - total_visits
+        denominator = total_visits * (total_visits - 1)
+        
+        # Handle N=1 edge case where denominator is 0. If 1 visit, COCI = 1.
+        coci = (numerator / denominator).fillna(1.0).rename('CONTINUITY_OF_CARE_INDEX')
         
         # 4. Diagnostic Latency (Vectorized)
         # Find Date of First Claim per patient
@@ -402,7 +420,7 @@ class BitathonDataPipeline:
         total_cost = df.groupby('DESYNPUF_ID')['COST'].sum().rename('TOTAL_COST')
         
         # Combine all
-        final_features = pd.concat([cfi, unique_providers, total_visits, total_cost, complex_features], axis=1)
+        final_features = pd.concat([cfi, coci, unique_providers, total_visits, total_cost, complex_features], axis=1)
         
         # Join with Cohort demographic info? (Age, Sex, Race)
         # Assuming cohort is loaded
@@ -434,6 +452,12 @@ class BitathonDataPipeline:
         
         df['RANK_COST'] = df['TOTAL_COST'].rank(pct=True).fillna(0.5)
         df['RANK_CFI'] = df['CARE_FRAGMENTATION_INDEX'].rank(pct=True).fillna(0.5)
+        if 'CONTINUITY_OF_CARE_INDEX' in df.columns:
+             # COCI High is Good (Continuity). Low is Bad (Inefficient).
+             # So we invert it: 1 - COCI for "Inefficiency Score"
+             df['RANK_COCI_INV'] = (1 - df['CONTINUITY_OF_CARE_INDEX']).rank(pct=True).fillna(0.5)
+        else:
+             df['RANK_COCI_INV'] = 0.5
         
         # Latency: -1 means no diagnosis found in claims. 
         # For inefficiency, is late diagnosis bad? Yes.
@@ -451,8 +475,9 @@ class BitathonDataPipeline:
         # Composite Score
         # Weights: Cost (0.5), CFI (0.3), Latency (0.2)
         df['INEFFICIENCY_SCORE'] = (
-            (df['RANK_COST'] * 0.5) +
-            (df['RANK_CFI'] * 0.3) +
+            (df['RANK_COST'] * 0.4) +
+            (df['RANK_CFI'] * 0.2) +
+            (df['RANK_COCI_INV'] * 0.2) +
             (df['RANK_LATENCY'] * 0.2)
         )
         

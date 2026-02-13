@@ -12,10 +12,15 @@ def main():
     print(f"Initializing pipeline with data from: {DATA_DIR}")
     pipeline = BitathonDataPipeline(DATA_DIR)
     
-    # Reload Cohort
-    print("Step 1: Reloading Cohort...")
+    print("Step 1: Reloading Cohort (Multimorbid: CKD + HF + Diabetes)...")
     pipeline.load_beneficiaries(sample_suffix="20")
-    pipeline.filter_cohort()
+    
+    conditions = {
+        "SP_CHRNKIDN": 1,
+        "SP_CHF": 1,
+        "SP_DIABETES": 1
+    }
+    pipeline.filter_cohort(conditions)
     
     # Reload Claims
     print("Step 2: Reloading Claims...")

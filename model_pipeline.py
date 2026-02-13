@@ -27,7 +27,9 @@ class InefficiencyModel:
         # Define features
         feature_cols = [
             'CARE_FRAGMENTATION_INDEX',
+            'CONTINUITY_OF_CARE_INDEX',
             'PROVIDER_SWITCHING_VELOCITY',
+            'COST_ACCUMULATION_RATE',
             'DIAGNOSTIC_LATENCY',
             'UNIQUE_PROVIDERS',
             'TOTAL_VISITS',
